@@ -11,7 +11,7 @@ class ShellTests(unittest.TestCase):
     def test_shell_syntax_on_available_bash_versions(self):
         candidates = ['/bin/bash', '/opt/homebrew/bin/bash', '/usr/local/bin/bash',
                       '/home/linuxbrew/.linuxbrew/bin/bash', shutil.which('bash')]
-        scripts = [ROOT / name for name in ('bootstrap.sh', 'install.sh', 'uninstall.sh',
+        scripts = [ROOT / name for name in ('bootstrap.sh', 'install.sh', 'clean.sh',
                                             'shell/bashrc', 'shell/bash_profile')]
         scripts += list((ROOT / 'shell/config').glob('*.bash'))
         for bash in dict.fromkeys(candidates):

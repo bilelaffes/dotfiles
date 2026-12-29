@@ -34,11 +34,15 @@ if command -v git >/dev/null 2>&1 && ! complete -p git >/dev/null 2>&1; then
     done
 fi
 
-for _personal_cli in kubectl helm helmfile docker k9s; do
-    if command -v "$_personal_cli" >/dev/null 2>&1; then
+# Prefer completions already registered by the package manager.
+for _personal_cli in kubectl helm helmfile docker k9s golangci-lint yq; do
+    if command -v "$_personal_cli" >/dev/null 2>&1 && ! complete -p "$_personal_cli" >/dev/null 2>&1; then
         source <("$_personal_cli" completion bash 2>/dev/null)
     fi
 done
+if command -v gh >/dev/null 2>&1 && ! complete -p gh >/dev/null 2>&1; then
+    source <(gh completion -s bash 2>/dev/null)
+fi
 if declare -F __start_kubectl >/dev/null; then
     complete -o default -F __start_kubectl k
 fi

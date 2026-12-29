@@ -17,6 +17,9 @@
   },
   "terminal.integrated.defaultProfile.osx": "Bash",
   "terminal.integrated.defaultProfile.linux": "Bash",
+  "terminal.integrated.scrollback": 100000,
+  "terminal.integrated.mouseWheelScrollSensitivity": 3,
+  "terminal.integrated.gpuAcceleration": "off",
   "workbench.iconTheme": "material-icon-theme",
   "workbench.colorTheme": "Flatland Monokai"
 }

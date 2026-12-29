@@ -45,7 +45,7 @@ def _validate_owner(root, record):
         raise RuntimeError(f"Rust ownership marker does not match: {marker}")
 
 
-def _external_rust(home):
+def _external_rust(home, find_command=None):
     for name in ("CARGO_HOME", "RUSTUP_HOME"):
         if os.environ.get(name):
             return f"{name} is already configured"
@@ -54,8 +54,9 @@ def _external_rust(home):
         if path.exists() or path.is_symlink():
             return f"existing {path}"
     for command in ("rustup", "rustc", "cargo"):
-        if shutil.which(command):
-            return f"existing {command} in PATH"
+        executable = find_command(home, command) if find_command else shutil.which(command)
+        if executable:
+            return f"existing {command} at {executable}"
     return None
 
 
@@ -95,7 +96,7 @@ def _write_env(root, provider_bin):
     )
 
 
-def setup(repo, home, state, save, run, dry_run=False):
+def setup(repo, home, state, save, run, dry_run=False, find_command=None):
     """Install stable and useful components only into an owned, dedicated root.
 
     New installations use packages.json's rust_components (or defaults).
@@ -106,7 +107,7 @@ def setup(repo, home, state, save, run, dry_run=False):
     record = state.get("rust", {})
     owned = bool(record.get("owner"))
     if not owned:
-        existing = _external_rust(home)
+        existing = _external_rust(home, find_command)
         if existing:
             return f"Rust preserved ({existing})"
     _check_path(home, root)

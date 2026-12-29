@@ -81,6 +81,7 @@ class BaseFixture(unittest.TestCase):
                 source.write_text('# portable config\n')
         (self.repo / 'vscode').mkdir()
         (self.repo / 'vscode/settings.json').write_text('{}\n')
+        (self.repo / 'vscode/keybindings.json').write_text('[]\n')
         self.stdout = contextlib.redirect_stdout(io.StringIO())
         self.stderr = contextlib.redirect_stderr(io.StringIO())
         self.stdout.__enter__()
@@ -295,13 +296,54 @@ class LifecycleTests(BaseFixture):
             again.remove_git_include()
         self.assertEqual(target.read_text(), '[user]\n\tname = Original\n')
 
+    def test_vscode_restores_original_files_after_skipped_uninstall(self):
+        for system, location in [('Darwin', 'Library/Application Support/Code/User'),
+                                 ('Linux', '.config/Code/User')]:
+            with self.subTest(system=system), mock.patch.object(manage.platform, 'system', return_value=system):
+                directory = self.home / location
+                directory.mkdir(parents=True)
+                originals = {'settings.json': b'{"editor.fontSize": 14}\n',
+                             'keybindings.json': b'// personal shortcuts\r\n[]\r\n'}
+                for name, content in originals.items():
+                    (directory / name).write_bytes(content)
+                manager = self.manager()
+                with manager.locked():
+                    manager.configs()
+                skipped = self.manager(no_vscode=True)
+                with skipped.locked():
+                    skipped.restore_configs()
+                for name in originals:
+                    self.assertTrue((directory / name).is_symlink())
+                    self.assertEqual((directory / name).resolve(), self.repo / 'vscode' / name)
+                restore = self.manager()
+                with restore.locked():
+                    restore.restore_configs()
+                for name, content in originals.items():
+                    self.assertFalse((directory / name).is_symlink())
+                    self.assertEqual((directory / name).read_bytes(), content)
+
+    def test_no_vscode_install_leaves_existing_shortcuts_in_place(self):
+        directory = self.home / '.config/Code/User'
+        directory.mkdir(parents=True)
+        bindings = directory / 'keybindings.json'
+        bindings.write_text('// existing\n[]\n')
+        manager = self.manager(no_vscode=True)
+        with manager.locked(), mock.patch.object(manage.platform, 'system', return_value='Linux'):
+            manager.configs()
+            self.assertFalse((directory / 'settings.json').exists())
+            self.assertFalse(bindings.is_symlink())
+            self.assertEqual(bindings.read_text(), '// existing\n[]\n')
+
     def test_linux_vscode_settings_use_config_directory(self):
         manager = self.manager()
         with manager.locked(), mock.patch.object(manage.platform, 'system', return_value='Linux'):
             manager.configs()
             self.assertTrue((self.home / '.config/Code/User/settings.json').is_symlink())
+            bindings = self.home / '.config/Code/User/keybindings.json'
+            self.assertTrue(bindings.is_symlink())
             self.assertFalse((self.home / 'Library').exists())
             manager.restore_configs()
+            self.assertFalse(manage.exists(bindings))
 
     def test_wrappers_preserve_homebrew_already_in_path(self):
         binaries = self.root / 'bin'
@@ -312,7 +354,7 @@ class LifecycleTests(BaseFixture):
         python = binaries / 'python3'
         python.write_text('#!/bin/sh\ncommand -v brew\n')
         python.chmod(0o700)
-        for wrapper in ('install.sh', 'uninstall.sh'):
+        for wrapper in ('install.sh', 'clean.sh'):
             with self.subTest(wrapper=wrapper):
                 result = subprocess.run(
                     ['/bin/bash', str(Path(__file__).parents[1] / wrapper), '--help'],
@@ -322,21 +364,34 @@ class LifecycleTests(BaseFixture):
 
     def test_alternate_home_rejects_tool_actions(self):
         with self.assertRaises(SystemExit) as result:
-            manage.main(['install', '--target-home', str(self.home)])
-        self.assertEqual(result.exception.code, 2)
-        with self.assertRaises(SystemExit) as result:
-            manage.main(['uninstall', '--target-home', str(self.home), '--purge-tools'])
+            manage.main(['--target-home', str(self.home)])
         self.assertEqual(result.exception.code, 2)
 
 
-class OwnershipTests(BaseFixture):
+class ToolsFixture(BaseFixture):
     def setUp(self):
         super().setUp()
+        # Package ownership tests must never discover binaries from the host.
+        # HOME remains untouched; Manager receives the isolated home explicitly.
+        self.command_bin = self.root / 'commands'
+        self.command_bin.mkdir()
+        path_patch = mock.patch.dict(os.environ, {'PATH': str(self.command_bin)})
+        path_patch.start()
+        self.addCleanup(path_patch.stop)
         self.fake = FakeTools()
         self.manager_instance = self.manager(runner=self.fake)
         self.manager_instance.brew = '/fake/brew'
         self.manager_instance.code = '/fake/code'
 
+    def executable(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\nexit 0\n')
+        path.chmod(0o700)
+        return path
+
+
+class OwnershipTests(ToolsFixture):
     def test_linux_without_code_skips_casks_and_warns_about_extensions(self):
         manifest = {'formulae': [], 'casks': ['visual-studio-code'],
                     'vscode_extensions': ['new.extension']}
@@ -502,10 +557,248 @@ class OwnershipTests(BaseFixture):
         app = self.home / 'Applications/Visual Studio Code.app'
         app.mkdir(parents=True)
         manager = self.manager_instance
+        manager.code = None
         with manager.locked():
             manager.add_tools('casks', ['visual-studio-code'])
         self.assertFalse(manager.state['tools']['casks'])
         self.assertFalse(self.fake.casks)
+
+
+class ExternalToolsTests(ToolsFixture):
+    def test_external_code_cli_is_enough_to_skip_the_cask(self):
+        code = self.executable(self.home / '.local/bin/code')
+        manager = self.manager(runner=self.fake)
+        manager.brew = '/fake/brew'
+        self.assertEqual(manager.code, str(code))
+        with manager.locked(), mock.patch.object(Path, 'exists', return_value=False):
+            manager.add_tools('casks', ['visual-studio-code'])
+        self.assertFalse(manager.state['tools']['casks'])
+        self.assertFalse(self.fake.casks)
+
+    def test_external_rust_outside_path_is_not_reinstalled(self):
+        rustc = self.executable(self.home / '.local/bin/rustc')
+        (self.repo / 'packages.json').write_text('{}')
+        spec = importlib.util.spec_from_file_location('rust_setup', Path(SPEC.origin).with_name('rust_setup.py'))
+        rust = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rust)
+        manager = self.manager_instance
+        manager.no_vscode = True
+        with manager.locked(), mock.patch.dict('sys.modules', {'rust_setup': rust}), \
+                mock.patch.dict(os.environ, {'CARGO_HOME': '', 'RUSTUP_HOME': ''}):
+            manager.install_tools()
+        self.assertNotIn('rust', manager.state)
+        self.assertFalse((self.home / '.local/share/dotfiles/rust').exists())
+        self.assertTrue(rustc.is_file())
+
+    def test_only_compatible_external_versions_satisfy_shell_helm_and_yq(self):
+        manager = self.manager_instance
+        compatible = {'bash': 'GNU bash, version 5.3.20(1)-release',
+                      'helm': 'v3.19.5+g4a19a5b',
+                      'yq': 'yq (https://github.com/mikefarah/yq/) version v4.54.1'}
+        incompatible = {'bash': 'GNU bash, version 3.2.57(1)-release',
+                        'helm': 'v4.0.0', 'yq': 'yq 4.0.0'}
+        requested = ['bash', 'helm@3', 'yq']
+        with manager.locked():
+            for versions in (compatible, incompatible):
+                for command, output in versions.items():
+                    binary = self.executable(self.command_bin / command)
+                    binary.write_text(f"#!/bin/sh\necho '{output}'\n")
+                manager.add_tools('formulae', requested)
+                self.assertEqual(self.fake.formulae, set() if versions == compatible else set(requested))
+
+    def test_compose_plugin_is_sufficient_without_standalone_binary(self):
+        docker = self.executable(self.command_bin / 'docker')
+        docker.write_text('#!/bin/sh\n[ "$*" = "compose version --short" ] || exit 1\necho 2.40.0\n')
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['docker', 'docker-compose'])
+            self.assertEqual(self.fake.formulae, set())
+            docker.write_text('#!/bin/sh\nexit 1\n')
+            manager.add_tools('formulae', ['docker', 'docker-compose'])
+            self.assertEqual(self.fake.formulae, {'docker-compose'})
+
+    def test_completion_library_must_be_v2_and_is_not_sourced(self):
+        script = self.root / 'bash_completion'
+        marker = self.root / 'sourced'
+        script.write_text(f"BASH_COMPLETION_VERSINFO=(\n 2 14 0\n)\n: > '{marker}'\n")
+        manager = self.manager_instance
+        with manager.locked(), mock.patch.object(manage, 'COMPLETION_FILES', (script,)):
+            manager.add_tools('formulae', ['bash-completion@2'])
+            self.assertEqual(self.fake.formulae, set())
+            self.assertFalse(marker.exists())
+            script.write_text('BASH_COMPLETION_VERSINFO=(1 3)\n')
+            manager.add_tools('formulae', ['bash-completion@2'])
+            self.assertEqual(self.fake.formulae, {'bash-completion@2'})
+
+    def test_relative_path_entries_cannot_provide_a_fake_bash(self):
+        marker = self.root / 'ran'
+        binary = self.executable(self.command_bin / 'bash')
+        binary.write_text(f"#!/bin/sh\n: > '{marker}'\necho 'GNU bash, version 5.3'\n")
+        relative = os.path.relpath(self.command_bin)
+        with mock.patch.dict(os.environ, {'PATH': relative + ':'}):
+            self.assertIsNone(manage.external_tool(self.home, 'bash'))
+        self.assertFalse(marker.exists())
+
+    def test_formula_names_map_to_the_actual_external_commands(self):
+        commands = {
+            'kubernetes-cli': 'kubectl',
+            'awscli': 'aws',
+            'cilium-cli': 'cilium',
+            'docker-credential-helper-ecr': 'docker-credential-ecr-login',
+            'hashicorp/tap/terraform': 'terraform',
+        }
+        paths = [self.executable(self.command_bin / command) for command in commands.values()]
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', list(commands))
+        self.assertEqual(self.fake.formulae, set())
+        self.assertEqual(manager.state['tools']['formulae'], [])
+        self.assertEqual(manager.state['tools']['pending'], [])
+        self.assertTrue(all(path.is_file() for path in paths))
+        self.assertFalse(any(call[0][1] == 'install' for call in self.fake.calls))
+
+    def test_formula_name_alone_does_not_replace_the_actual_command(self):
+        wrong_command = self.executable(self.command_bin / 'kubernetes-cli')
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['kubernetes-cli'])
+        self.assertEqual(self.fake.formulae, {'kubernetes-cli'})
+        self.assertEqual(manager.state['tools']['formulae'], ['kubernetes-cli'])
+        self.assertTrue(wrong_command.is_file())
+
+    def test_known_user_bin_directories_are_checked_without_being_in_path(self):
+        requested = {'fzf': '.local/bin/fzf', 'gopls': 'go/bin/gopls',
+                     'docker': '.docker/bin/docker'}
+        files = [self.executable(self.home / relative) for relative in requested.values()]
+        original_home = os.environ.get('HOME')
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', list(requested))
+            manager.purge_tools()
+        self.assertEqual(os.environ.get('HOME'), original_home)
+        self.assertEqual(self.fake.formulae, set())
+        self.assertEqual(manager.state['tools']['formulae'], [])
+        self.assertTrue(all(path.is_file() for path in files))
+        self.assertFalse(any(call[0][1] in ('install', 'uninstall') for call in self.fake.calls))
+
+    def test_external_executable_symlink_is_preserved_and_not_adopted(self):
+        target = self.executable(self.home / 'manual/fzf-real')
+        link = self.command_bin / 'fzf'
+        link.symlink_to(target)
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf'])
+            self.assertEqual(self.fake.formulae, set())
+            self.assertEqual(manager.state['tools']['formulae'], [])
+            manager.purge_tools()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), target)
+        self.assertTrue(target.is_file())
+        self.assertEqual(self.fake.formulae, set())
+        self.assertEqual(manager.state['tools']['formulae'], [])
+
+    def test_known_user_bin_directory_symlink_is_preserved(self):
+        target_directory = self.home / 'toolcache'
+        executable = self.executable(target_directory / 'gopls')
+        link = self.home / 'go/bin'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target_directory, target_is_directory=True)
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['gopls'])
+            self.assertEqual(self.fake.formulae, set())
+            self.assertEqual(manager.state['tools']['formulae'], [])
+            manager.purge_tools()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), target_directory)
+        self.assertTrue(executable.is_file())
+
+    def test_broken_symlink_nonexecutable_and_directory_do_not_count_as_tools(self):
+        (self.command_bin / 'fzf').symlink_to(self.home / 'missing-fzf')
+        nonexecutable = self.command_bin / 'tree'
+        nonexecutable.write_text('not executable')
+        nonexecutable.chmod(0o600)
+        (self.command_bin / 'jq').symlink_to(nonexecutable)
+        directory = self.command_bin / 'gh'
+        directory.mkdir(mode=0o700)
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf', 'tree', 'gh', 'jq'])
+        self.assertEqual(self.fake.formulae, {'fzf', 'tree', 'gh', 'jq'})
+        self.assertEqual(set(manager.state['tools']['formulae']), {'fzf', 'tree', 'gh', 'jq'})
+        self.assertTrue((self.command_bin / 'fzf').is_symlink())
+        self.assertEqual(nonexecutable.read_text(), 'not executable')
+        self.assertTrue(directory.is_dir())
+
+    def test_nonexecutable_in_known_user_bin_does_not_skip_installation(self):
+        candidate = self.home / '.local/bin/fzf'
+        candidate.parent.mkdir(parents=True)
+        candidate.write_text('not executable')
+        candidate.chmod(0o600)
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf'])
+        self.assertEqual(self.fake.formulae, {'fzf'})
+        self.assertEqual(manager.state['tools']['formulae'], ['fzf'])
+        self.assertEqual(candidate.read_text(), 'not executable')
+
+    def test_unrelated_home_directory_is_not_recursively_searched(self):
+        unrelated = self.executable(self.home / 'project/fixtures/fzf')
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf'])
+        self.assertEqual(self.fake.formulae, {'fzf'})
+        self.assertEqual(manager.state['tools']['formulae'], ['fzf'])
+        self.assertTrue(unrelated.is_file())
+
+    def test_purge_removes_only_new_brew_tool_and_leaves_external_tool(self):
+        external = self.executable(self.command_bin / 'fzf')
+        original = external.read_bytes()
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf', 'k9s'])
+            self.assertEqual(manager.state['tools']['formulae'], ['k9s'])
+        again = self.manager(runner=self.fake)
+        again.brew = '/fake/brew'
+        with again.locked():
+            again.purge_tools()
+        removals = [call[0][-1] for call in self.fake.calls if call[0][1] == 'uninstall']
+        self.assertEqual(removals, ['k9s'])
+        self.assertEqual(self.fake.formulae, set())
+        self.assertEqual(again.state['tools']['formulae'], [])
+        self.assertEqual(external.read_bytes(), original)
+        self.assertTrue(os.access(external, os.X_OK))
+
+    def test_owned_brew_package_remains_owned_when_an_external_copy_appears(self):
+        manager = self.manager_instance
+        with manager.locked():
+            manager.add_tools('formulae', ['fzf'])
+            external = self.executable(self.command_bin / 'fzf')
+            manager.add_tools('formulae', ['fzf'])
+            self.assertEqual(manager.state['tools']['formulae'], ['fzf'])
+            manager.purge_tools()
+        self.assertEqual(self.fake.formulae, set())
+        self.assertTrue(external.is_file())
+        self.assertTrue(os.access(external, os.X_OK))
+
+    def test_dry_run_recognizes_external_tool_without_claiming_or_writing(self):
+        external = self.executable(self.home / 'go/bin/gopls')
+        before = sorted(str(path.relative_to(self.home)) for path in self.home.rglob('*'))
+        manager = self.manager_instance
+        manager.dry_run = True
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), manager.locked():
+            manager.add_tools('formulae', ['gopls', 'k9s'])
+            manager.purge_tools()
+        self.assertNotIn('Install formulae: gopls', output.getvalue())
+        self.assertIn('Install formulae: k9s', output.getvalue())
+        self.assertEqual(manager.state['tools']['formulae'], [])
+        self.assertEqual(manager.state['tools']['pending'], [])
+        self.assertEqual(self.fake.formulae, set())
+        self.assertFalse(any(call[0][1] in ('install', 'uninstall') for call in self.fake.calls))
+        self.assertFalse(manager.directory.exists())
+        self.assertTrue(external.is_file())
+        self.assertEqual(before, sorted(str(path.relative_to(self.home)) for path in self.home.rglob('*')))
 
 
 if __name__ == '__main__':

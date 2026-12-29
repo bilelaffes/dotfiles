@@ -8,12 +8,23 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
 VERSION = 1
+# Formulae whose executable name differs from the last component of the formula.
+COMMANDS = {
+    'awscli': 'aws',
+    'cilium-cli': 'cilium',
+    'docker-credential-helper-ecr': 'docker-credential-ecr-login',
+    'helm@3': 'helm',
+    'kubernetes-cli': 'kubectl',
+}
+COMPLETION_FILES = (Path('/usr/share/bash-completion/bash_completion'), Path('/etc/bash_completion'))
+VSCODE_FILES = ('settings.json', 'keybindings.json')
 FILE_MAP = (
     ('shell/bashrc', '.bashrc'),
     ('shell/bash_profile', '.bash_profile'),
@@ -45,6 +56,67 @@ def run(command, **kwargs):
     return subprocess.run([str(part) for part in command], **kwargs)
 
 
+def version_output(executable, *args):
+    """Only probe local versions when a command name alone is ambiguous."""
+    try:
+        result = run([executable, *args], check=False, timeout=5, stdin=subprocess.DEVNULL,
+                     env={**os.environ, 'LC_ALL': 'C'}, errors='replace')
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def compatible(name, executable):
+    if name == 'bash':
+        match = re.search(r'\bversion (\d+)\.', version_output(executable, '--version'))
+        return bool(match and int(match[1]) >= 5)
+    if name == 'helm@3':
+        return version_output(executable, 'version', '--short').startswith('v3.')
+    if name == 'yq':
+        version = version_output(executable, '--version')
+        return 'mikefarah/yq' in version and bool(re.search(r'\bv?4\.', version))
+    return True
+
+
+def command_path(home, command):
+    # Mirror the user directories added by shell/config/env.bash on the next login.
+    # Ignore relative entries so a file in the current project cannot count as a tool.
+    directories = [Path(p) for p in os.get_exec_path() if os.path.isabs(p)]
+    cargo = Path(os.environ.get('CARGO_HOME') or home / '.cargo')
+    for path in (cargo / 'bin', home / '.docker/bin', home / 'go/bin', home / '.local/bin'):
+        if path.is_absolute() and path not in directories:
+            directories.insert(0, path)
+    for directory in directories:
+        candidate = directory / command
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def external_tool(home, formula):
+    name = formula.rsplit('/', 1)[-1]
+    if name == 'bash-completion@2':
+        # This package supplies a sourced library rather than a command.
+        for path in COMPLETION_FILES:
+            if not path.is_file():
+                continue
+            try:
+                content = path.read_text(errors='replace')
+            except OSError:
+                continue
+            if re.search(r'BASH_COMPLETION_VERSINFO=\(\s*2\b', content):
+                return str(path)
+        return None
+    executable = command_path(home, COMMANDS.get(name, name))
+    if executable and compatible(name, executable):
+        return executable
+    if name == 'docker-compose':
+        docker = command_path(home, 'docker')
+        if docker and version_output(docker, 'compose', 'version', '--short'):
+            return docker + ' compose'
+    return None
+
+
 class Manager:
     def __init__(self, repo, home, dry_run=False, no_vscode=False, runner=run):
         self.repo, self.home = Path(repo).resolve(), Path(home).resolve()
@@ -55,7 +127,7 @@ class Manager:
                       'tools': {'formulae': [], 'casks': [], 'extensions': [], 'pending': []}}
         self.problems = []
         self.brew = shutil.which('brew')
-        self.code = shutil.which('code')
+        self.code = command_path(self.home, 'code')
         if not self.code and platform.system() == 'Darwin':
             candidate = Path('/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code')
             if candidate.is_file():
@@ -229,7 +301,9 @@ class Manager:
                 self.problem('Managed Git include was changed; keeping your .gitconfig.')
             return
         # Consult Git itself to recognize equivalent pre-existing include.path values.
-        git = shutil.which('git')
+        # A config-only test target must never supply an executable to the installer.
+        git = (command_path(self.home, 'git') if self.home == Path.home().resolve()
+               else shutil.which('git'))
         if not git:
             self.problem('Git unavailable; include was not installed. Re-run after installing Git.')
             return
@@ -300,16 +374,17 @@ class Manager:
         for source, target in FILE_MAP:
             self.link(source, target)
         if not self.no_vscode:
-            target = ('Library/Application Support/Code/User/settings.json'
-                      if platform.system() == 'Darwin' else '.config/Code/User/settings.json')
-            self.link('vscode/settings.json', target)
+            directory = ('Library/Application Support/Code/User'
+                         if platform.system() == 'Darwin' else '.config/Code/User')
+            for name in VSCODE_FILES:
+                self.link('vscode/' + name, directory + '/' + name)
         self.git_include()
 
     def restore_configs(self):
         self.remove_git_include()
         for key, entry in reversed(list(self.state['files'].items())):
             target = Path(key)
-            if self.no_vscode and target.name == 'settings.json':
+            if self.no_vscode and target.name in VSCODE_FILES:
                 continue
             if (entry['phase'] == 'planned' and exists(target)
                     and entry['original'] == fingerprint(target)
@@ -407,10 +482,14 @@ class Manager:
             if installed_name(name, installed):
                 self.say('Already installed: ' + name)
                 continue
+            if category == 'formulae':
+                existing = external_tool(self.home, name)
+                if existing:
+                    self.say(f'Keep existing {name}: {existing} (not managed)')
+                    continue
             if (category == 'casks' and name == 'visual-studio-code'
-                    and any(candidate.exists() for candidate in (
-                        Path('/Applications/Visual Studio Code.app'),
-                        self.home / 'Applications/Visual Studio Code.app'))):
+                    and (self.code or Path('/Applications/Visual Studio Code.app').exists()
+                         or (self.home / 'Applications/Visual Studio Code.app').exists())):
                 self.say('Keep existing VS Code application (not managed by this installer).')
                 continue
             self.say('Install ' + category + ': ' + name)
@@ -450,7 +529,7 @@ class Manager:
             self.add_tools('casks', casks)
         elif manifest.get('casks'):
             self.say('Linux: macOS applications (casks) are skipped.')
-        self.code = shutil.which('code') or self.code
+        self.code = command_path(self.home, 'code') or self.code
         if not self.code and platform.system() == 'Darwin':
             candidate = Path('/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code')
             if candidate.is_file():
@@ -460,7 +539,8 @@ class Manager:
         except ImportError:
             rust_setup = None
         if rust_setup:
-            self.say(rust_setup.setup(self.repo, self.home, self.state, self.save, self.run, dry_run=self.dry_run))
+            self.say(rust_setup.setup(self.repo, self.home, self.state, self.save, self.run,
+                                      dry_run=self.dry_run, find_command=command_path))
         if not self.no_vscode:
             if self.code:
                 self.add_tools('extensions', manifest.get('vscode_extensions', []))
@@ -526,35 +606,21 @@ class Manager:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['install', 'uninstall'])
-    parser.add_argument('--dry-run', action='store_true', help='Show changes without writing files or installing tools')
-    parser.add_argument('--configs-only', action='store_true', help='Only link configuration; no package/tool actions')
+    parser = argparse.ArgumentParser(prog='install.sh', description=__doc__, allow_abbrev=False)
+    parser.add_argument('--dry-run', action='store_true', help='Show changes without installing')
+    parser.add_argument('--configs-only', action='store_true', help='Only link configuration')
     parser.add_argument('--no-vscode', action='store_true', help='Skip VS Code settings, extensions and application')
-    parser.add_argument('--purge-tools', action='store_true', help='Uninstall only tools recorded as added by this installer')
     parser.add_argument('--target-home', type=Path, default=Path.home(), help='Isolated home for config-only testing')
     args = parser.parse_args(argv)
-    if args.action == 'install' and args.purge_tools:
-        parser.error('--purge-tools is only available for uninstall')
-    if args.action == 'uninstall' and args.configs_only:
-        parser.error('--configs-only is only available for install; uninstall keeps tools by default')
-    if args.target_home.resolve() != Path.home().resolve():
-        if args.action == 'install' and not args.configs_only:
-            parser.error('--target-home requires --configs-only for install')
-        if args.purge_tools:
-            parser.error('--purge-tools is forbidden with an alternative --target-home')
+    if args.target_home.resolve() != Path.home().resolve() and not args.configs_only:
+        parser.error('--target-home requires --configs-only for install')
     manager = Manager(Path(__file__).resolve().parent.parent, args.target_home,
                       args.dry_run, args.no_vscode)
     try:
-        with manager.locked(create=args.action == 'install'):
-            if args.action == 'install':
-                if not args.configs_only:
-                    manager.install_tools()
-                manager.configs()
-            else:
-                manager.restore_configs()
-                if args.purge_tools:
-                    manager.purge_tools()
+        with manager.locked():
+            if not args.configs_only:
+                manager.install_tools()
+            manager.configs()
         if manager.problems:
             print('Some items were kept or skipped; see warnings above. State/backups: ' + str(manager.directory))
             return 1
